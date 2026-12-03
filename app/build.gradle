@@ -29,5 +29,5 @@ android {
 
 dependencies {
     // Firefox's engine (GeckoView). "latest.release" = newest published build.
-    implementation 'org.mozilla.geckoview:geckoview:latest.release'
+    implementation 'org.mozilla.geckoview:geckoview:[140.0,150.0)'
 }
