@@ -1,0 +1,8 @@
+ALPHA — AUTO COUNTER FOLDER
+
+Put your counter audio here with this exact name:
+  counter/SM.mp3
+
+When someone mutes you during a call and Auto-Unmute brings your mic back,
+ALPHA pauses the song that is playing, plays SM.mp3 to the call, then resumes
+the song from the same second.
