@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Alpha",
-  "version": "9.3",
-  "version_name": "9.3 · ULTRA Lite",
-  "description": "ALPHA Mic Booster v9.3 for Discord",
+  "name": "ALPHA Discord Mic Studio",
+  "version": "9.1",
+  "version_name": "9.1",
+  "description": "ALPHA Discord Mic Studio",
   "browser_specific_settings": {
     "gecko": {
       "id": "alpha@alpha.local"
@@ -17,11 +17,11 @@
   "host_permissions": [
     "https://discord.com/*",
     "https://*.discord.com/*",
-    "https://alphamicbackend-production-d20a.up.railway.app/*"
+    "https://discordapp.com/*",
+    "https://*.discordapp.com/*"
   ],
   "background": {
     "scripts": [
-      "license-config.js",
       "background.js"
     ]
   },
@@ -29,7 +29,9 @@
     {
       "matches": [
         "https://discord.com/*",
-        "https://*.discord.com/*"
+        "https://*.discord.com/*",
+        "https://discordapp.com/*",
+        "https://*.discordapp.com/*"
       ],
       "js": [
         "inject.js"
@@ -41,10 +43,11 @@
     {
       "matches": [
         "https://discord.com/*",
-        "https://*.discord.com/*"
+        "https://*.discord.com/*",
+        "https://discordapp.com/*",
+        "https://*.discordapp.com/*"
       ],
       "js": [
-        "license-config.js",
         "content.js"
       ],
       "run_at": "document_idle",
@@ -55,15 +58,13 @@
     {
       "resources": [
         "icons/*",
-        "AUDIO/*",
-        "theme/*",
-        "fonts/*",
-        "counter/*",
-        "worklet.js"
+        "AUDIO/*.mp3"
       ],
       "matches": [
         "https://discord.com/*",
-        "https://*.discord.com/*"
+        "https://*.discord.com/*",
+        "https://discordapp.com/*",
+        "https://*.discordapp.com/*"
       ]
     }
   ],

@@ -7,6 +7,10 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 
 import org.mozilla.geckoview.AllowOrDeny;
 import org.mozilla.geckoview.GeckoResult;
@@ -30,6 +34,7 @@ public class MainActivity extends Activity {
     private GeckoSession session;
     private GeckoSession.PermissionDelegate.Callback pendingAndroidPerms;
     private boolean canGoBack = false;
+    private View splash;
 
     /** Only Discord pages may load inside the app; anything else opens in the normal browser. */
     private static boolean isDiscordHost(String uri) {
@@ -53,7 +58,24 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         view = new GeckoView(this);
-        setContentView(view);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xFF000000);
+        root.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // Alpha logo stays on screen until Discord has finished loading (or 12 s at most).
+        FrameLayout sp = new FrameLayout(this);
+        sp.setBackgroundColor(0xFF000000);
+        sp.setClickable(true);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.splash_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int px = (int) (220 * getResources().getDisplayMetrics().density);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(px, px);
+        lp.gravity = android.view.Gravity.CENTER;
+        sp.addView(logo, lp);
+        root.addView(sp, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        splash = sp;
+        setContentView(root);
+        sp.postDelayed(this::hideSplash, 12000);
 
         if (sRuntime == null) {
             sRuntime = GeckoRuntime.create(getApplicationContext());
@@ -112,10 +134,24 @@ public class MainActivity extends Activity {
             }
         });
 
+        session.setProgressDelegate(new GeckoSession.ProgressDelegate() {
+            @Override
+            public void onPageStop(GeckoSession s, boolean success) {
+                hideSplash();
+            }
+        });
+
         session.open(sRuntime);
         view.setSession(session);
         askLaunchPermissions();
         session.loadUri(HOME);
+    }
+
+    private void hideSplash() {
+        final View v = splash;
+        if (v == null) return;
+        splash = null;
+        v.animate().alpha(0f).setDuration(250).withEndAction(() -> v.setVisibility(View.GONE)).start();
     }
 
     private void askLaunchPermissions() {

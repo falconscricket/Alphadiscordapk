@@ -13,9 +13,10 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="Alpha WA"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="Alpha Discord"
         android:largeHeap="true"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/AlphaTheme">
 
         <activity
             android:name=".MainActivity"
