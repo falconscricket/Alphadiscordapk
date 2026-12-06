@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ALPHA Discord Mic Studio",
-  "version": "9.1",
-  "version_name": "9.1",
+  "version": "9.2",
+  "version_name": "9.2",
   "description": "ALPHA Discord Mic Studio",
   "browser_specific_settings": {
     "gecko": {

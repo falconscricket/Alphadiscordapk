@@ -92,7 +92,7 @@
     .tab{ flex:1; text-align:center; padding:8px 1px; font-size:8.7px; color:#8a8a95; cursor:pointer;
       border-bottom:2px solid transparent; font-weight:400; white-space:nowrap; letter-spacing:.3px; }
     .tab.active{ color:#ffffff; border-bottom-color:#ffffff; }
-    .body{ padding:11px 12px; position:relative; z-index:1; }
+    .body{ padding:11px 12px; position:relative; z-index:1; height:380px; max-height:calc(100vh - 150px); overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }
     .panel{ display:none; }
     .panel.active{ display:block; }
     .status{ display:flex; align-items:center; gap:6px; font-size:9.5px; color:#8a8a95; margin-bottom:8px; }
@@ -207,6 +207,7 @@
             <input type="checkbox" id="enableToggle" checked>
             <span class="es-track"></span>
           </label>
+          <div class="icon-btn" id="lockBtn" title="Lock / unlock panel position">\u{1F512}</div>
           <div class="icon-btn" id="closeBtn">\u2715</div>
         </div>
         <div class="tabs">
@@ -335,6 +336,9 @@
             <div class="toggle-row"><span>Apply Voice FX to Sound</span>
               <label class="switch"><input type="checkbox" id="sbFxEnabled"><span class="st"></span></label>
             </div>
+            <div class="toggle-row"><span>Duck song while I talk</span>
+              <label class="switch"><input type="checkbox" id="sbDuck" checked><span class="st"></span></label>
+            </div>
             <div class="row"><label>Sound Volume <span class="val" id="sbVolumeVal">100%</span></label><input type="range" id="sbVolume" min="0" max="200" step="5" value="100"></div>
 
             <div class="section-label">RECORD &amp; SAVE <span id="recTimer" style="float:right;color:#fff">00:00</span></div>
@@ -379,23 +383,70 @@
     let hydrating = false;
     let testOn = false;
 
-    // Draggable header
+    // Draggable header + layout lock. Locked (default) = the panel cannot be moved by accident;
+    // position is remembered across reloads and always kept on screen.
     (function makeDraggable() {
-      const handle = $("#dragHandle");
-      let dragging = false, offX = 0, offY = 0;
+      const handle = $("#dragHandle"), lockBtn = $("#lockBtn");
+      let locked = true, dragging = false, moved = false, offX = 0, offY = 0;
+      function paintLock() {
+        lockBtn.textContent = locked ? "\u{1F512}" : "\u{1F513}";
+        handle.style.cursor = locked ? "default" : "grab";
+      }
+      function clampIntoView() {
+        if (host.style.left === "") return;
+        const w = host.offsetWidth || 280;
+        let l = parseFloat(host.style.left) || 0, t = parseFloat(host.style.top) || 0;
+        l = Math.min(Math.max(l, 60 - w), window.innerWidth - 60);
+        t = Math.min(Math.max(t, 0), window.innerHeight - 50);
+        host.style.left = l + "px"; host.style.top = t + "px";
+      }
+      function savePanel() {
+        try {
+          chrome.storage.local.set({ jmbPanel: {
+            left: host.style.left ? parseFloat(host.style.left) : null,
+            top: host.style.top ? parseFloat(host.style.top) : null,
+            locked
+          } });
+        } catch (_) {}
+      }
+      try {
+        chrome.storage.local.get(["jmbPanel"], (res) => {
+          const sp = res && res.jmbPanel;
+          if (sp) {
+            if (typeof sp.locked === "boolean") locked = sp.locked;
+            if (sp.left != null && sp.top != null) {
+              host.style.left = sp.left + "px"; host.style.top = sp.top + "px"; host.style.right = "auto";
+              clampIntoView();
+            }
+          }
+          paintLock();
+        });
+      } catch (_) { paintLock(); }
+      paintLock();
+
+      lockBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+      lockBtn.addEventListener("click", () => { locked = !locked; paintLock(); savePanel(); });
+
       handle.addEventListener("pointerdown", (e) => {
-        dragging = true;
-        offX = e.clientX - host.offsetLeft;
-        offY = e.clientY - host.offsetTop;
+        if (locked) return;
+        if (e.target.closest && e.target.closest(".icon-btn, .enable-switch")) return;
+        dragging = true; moved = false;
+        const r = host.getBoundingClientRect();
+        offX = e.clientX - r.left;
+        offY = e.clientY - r.top;
         handle.setPointerCapture(e.pointerId);
       });
       handle.addEventListener("pointermove", (e) => {
         if (!dragging) return;
+        moved = true;
         host.style.left = (e.clientX - offX) + "px";
         host.style.top = (e.clientY - offY) + "px";
         host.style.right = "auto";
       });
-      handle.addEventListener("pointerup", () => { dragging = false; });
+      const endDrag = () => { if (!dragging) return; dragging = false; clampIntoView(); if (moved) savePanel(); };
+      handle.addEventListener("pointerup", endDrag);
+      handle.addEventListener("pointercancel", endDrag);
+      window.addEventListener("resize", clampIntoView);
     })();
 
     $("#bubble").addEventListener("click", () => root.classList.remove("closed"));
@@ -559,6 +610,7 @@
     for(let i=1;i<=8;i++) $('#slot'+i).addEventListener('change',e=>pushState({['slot'+i]:e.target.checked}));
     $('#sbStopBtn').addEventListener('click',()=>{stopLocalAudio();window.postMessage({type:'ALPHA_SB_STOP'},'*');});
     bindToggle('sbFxEnabled','sbFxEnabled');
+    bindToggle('sbDuck','sbDuck');
     bindRange('sbVolume','sbVolume',v=>v.toFixed(0)+'%');
     $('#sbVolume').addEventListener('input',e=>{if(!hydrating){pushState({sbVolume:parseFloat(e.target.value)/100});if(localAudio)localAudio.volume=Math.min(1,parseFloat(e.target.value)/100);}});
 
@@ -625,6 +677,7 @@
       if (state.voicePreset) highlightVoice(state.voicePreset);
 
       $("#sbFxEnabled").checked = state.sbFxEnabled ?? false;
+      $("#sbDuck").checked = state.sbDuck ?? true;
       $("#soundboardEnabled").checked = state.soundboardEnabled ?? true;
       const sbv = Math.round((state.sbVolume ?? 1) * 100);
       $("#sbVolume").value = sbv; $("#sbVolumeVal").textContent = sbv + "%";

@@ -57,6 +57,7 @@
     // Soundboard
     sbFxEnabled: false,
     sbVolume: 1,
+    sbDuck: true,          // lower the song a little while I'm talking so my voice stays on top
     soundboardEnabled: false,
     soundAutoPlay: false,
     slot1: false, slot2: false, slot3: false, slot4: false,
@@ -90,7 +91,7 @@
   function getCtx() {
     if (!ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
-      try { ctx = new AC({ latencyHint: "interactive" }); } catch (_) { ctx = new AC(); }
+      try { ctx = new AC({ latencyHint: "balanced" }); } catch (_) { ctx = new AC(); }
       ensureGateWorklet(ctx);
     }
     if (ctx.state === "suspended") ctx.resume().catch(() => {});
@@ -349,6 +350,17 @@ registerProcessor("alpha-gate", AlphaGate);`;
 
     const dest = c.createMediaStreamDestination();
 
+    // Final mix bus: mic chain + song meet here, then a limiter (only active while a song plays)
+    // so the sum can never hard-clip. The song file is mastered at full scale, so without this
+    // the voice and the song fight each other and both come out thin / distorted on the far side.
+    const mix = c.createGain();
+    const limiter = c.createDynamicsCompressor();
+    limiter.threshold.value = 0; limiter.knee.value = 0; limiter.ratio.value = 1;
+    limiter.attack.value = 0.002; limiter.release.value = 0.12;
+    const sbDuck = c.createGain();       // song level follows my voice (ducking)
+    const voiceAn = c.createAnalyser();  // raw mic tap, used only to detect "I'm talking"
+    voiceAn.fftSize = 1024;
+
     // Soundboard mixing point — volume node, routed dynamically at play()
     // time to either the EQ input (FX applied) or straight to dest (dry).
     const sbGain = c.createGain();
@@ -356,6 +368,7 @@ registerProcessor("alpha-gate", AlphaGate);`;
 
     // Main mic chain: source -> gain -> booster -> EQ -> heavy -> pitch -> echo -> gate -> analyser -> dest
     source.connect(gainNode);
+    source.connect(voiceAn);
     gainNode.connect(boosterGain);
     boosterGain.connect(autoComp);
     autoComp.connect(autoMakeup);
@@ -369,7 +382,10 @@ registerProcessor("alpha-gate", AlphaGate);`;
     pitchOut.connect(echoIn);
     echoOut.connect(gate.input);
     gate.output.connect(analyser);
-    analyser.connect(dest);
+    analyser.connect(mix);
+    mix.connect(limiter);
+    limiter.connect(dest);
+    sbGain.connect(sbDuck);   // song path: sbGain -> sbDuck -> (mix | EQ chain), routed in playSoundboard()
 
     const engine = {
       source, gainNode, boosterGain, autoComp, autoMakeup,
@@ -378,6 +394,7 @@ registerProcessor("alpha-gate", AlphaGate);`;
       pitchIn, pitchDry, pitchWet, pitchOut, pitchNode,
       echoIn, echoOut, echoDelay, echoFeedback, echoWet,
       gate, analyser, dest,
+      mix, limiter, sbDuck, voiceAn,
       sbGain,
       sourceStream: stream
     };
@@ -393,7 +410,7 @@ registerProcessor("alpha-gate", AlphaGate);`;
   function allEngines() { return engines.concat(testEngine ? [testEngine] : []); }
   function estimateMs() {
     if (!ctx) return null;
-    let ms = (ctx.baseLatency || 0) * 1000 + 6; // + DynamicsCompressor look-ahead
+    let ms = (ctx.baseLatency || 0) * 1000 + 12; // + 2x DynamicsCompressor look-ahead (auto-gain + limiter)
     const e = engines[engines.length - 1] || testEngine;
     if (e) {
       if (e.gate && e.gate.kind === "worklet") ms += (128 / ctx.sampleRate) * 1000;
@@ -449,6 +466,7 @@ registerProcessor("alpha-gate", AlphaGate);`;
         try { e.source.disconnect(); } catch (_) {}
         e.source = c.createMediaStreamSource(ns);
         e.source.connect(e.gainNode);
+        if (e.voiceAn) e.source.connect(e.voiceAn);
         e.sourceStream = ns;
         watchTracks(e, ns);
         window.postMessage({ type: TAG + "_HOOKED" }, "*");
@@ -608,9 +626,56 @@ registerProcessor("alpha-gate", AlphaGate);`;
   // Soundboard — load an audio file, then play it mixed into the live call
   // ---------------------------------------------------------------------
   const sbCache = new Map(); // slot -> decoded AudioBuffer (decode once, play instantly)
+
+  // Stereo -> mono at decode time: half the RAM (an 11-minute song is ~250 MB decoded as stereo),
+  // and no phase loss when Discord folds the call audio down to mono anyway.
+  function toMono(c, buf) {
+    if (!buf || buf.numberOfChannels < 2) return buf;
+    try {
+      const out = c.createBuffer(1, buf.length, buf.sampleRate);
+      const o = out.getChannelData(0), a = buf.getChannelData(0), b = buf.getChannelData(1);
+      for (let i = 0; i < o.length; i++) o[i] = (a[i] + b[i]) * 0.5;
+      return out;
+    } catch (_) { return buf; }
+  }
+
+  function setLimiter(e, on) {
+    if (!e || !e.limiter || !ctx) return;
+    const t = ctx.currentTime;
+    e.limiter.threshold.setTargetAtTime(on ? -0.5 : 0, t, 0.02);
+    e.limiter.ratio.setTargetAtTime(on ? 20 : 1, t, 0.02);
+  }
+
+  // Song ducking: while I'm talking the song sits at ~50 % so my voice is never buried; it eases
+  // back up (~0.7 s) when I stop. Voice detection reads the RAW mic, so the song can't duck itself.
+  let duckBuf = null;
+  function duckTick() {
+    const e = engines[engines.length - 1] || testEngine;
+    if (!e || !e.voiceAn || !e.sbDuck || !ctx) return;
+    const want = !!(sbSourceNode && state.sbDuck);
+    let talking = false;
+    if (want) {
+      if (!duckBuf || duckBuf.length !== e.voiceAn.fftSize) duckBuf = new Float32Array(e.voiceAn.fftSize);
+      e.voiceAn.getFloatTimeDomainData(duckBuf);
+      let sum = 0;
+      for (let i = 0; i < duckBuf.length; i++) sum += duckBuf[i] * duckBuf[i];
+      const rms = Math.sqrt(sum / duckBuf.length);
+      const now = performance.now();
+      if (rms > 0.02) e._voiceUntil = now + 350;   // ~ -34 dBFS, with a 350 ms hold
+      talking = now < (e._voiceUntil || 0);
+    }
+    const target = talking ? 0.5 : 1;
+    if (target !== e._duckTarget) {
+      e._duckTarget = target;
+      e.sbDuck.gain.setTargetAtTime(target, ctx.currentTime, target < 1 ? 0.05 : 0.25);
+    }
+  }
+  setInterval(() => { try { duckTick(); } catch (_) {} }, 40);
+
   function loadSoundboard(arrayBuffer, slot, preload) {
     const c = getCtx();
-    c.decodeAudioData(arrayBuffer.slice(0)).then((buf) => {
+    c.decodeAudioData(arrayBuffer.slice(0)).then((raw) => {
+      const buf = toMono(c, raw);
       if (slot) sbCache.set(slot, buf);
       if (preload) { window.postMessage({ type: TAG + "_SB_PRELOADED", slot }, "*"); return; }
       sbBuffer = buf;
@@ -633,6 +698,7 @@ registerProcessor("alpha-gate", AlphaGate);`;
       try { sbSourceNode.stop(); } catch (_) {}
       sbSourceNode = null;
     }
+    allEngines().forEach((e) => setLimiter(e, false));
   }
 
   function playSoundboard() {
@@ -651,13 +717,18 @@ registerProcessor("alpha-gate", AlphaGate);`;
       // Independent player: it still works when the ALPHA mic engine is OFF / no call is active.
       src.connect(c.destination);
     } else {
-      try { engine.sbGain.disconnect(); } catch (_) {}
+      try { engine.sbDuck.disconnect(); } catch (_) {}
       src.connect(engine.sbGain);
-      if (state.sbFxEnabled) engine.sbGain.connect(engine.eq60);
-      else engine.sbGain.connect(engine.dest);
+      engine.sbDuck.connect(state.sbFxEnabled ? engine.eq60 : engine.mix);
+      engine._duckTarget = 1; engine.sbDuck.gain.setValueAtTime(1, c.currentTime);
+      setLimiter(engine, true);
     }
     src.onended = () => {
+      // Only react if THIS source is still the current one (tapping another pad stops the old one
+      // later and must not wipe the new one's state).
+      if (sbSourceNode !== src) return;
       sbSourceNode = null;
+      allEngines().forEach((e) => setLimiter(e, false));
       window.postMessage({ type: TAG + "_SB_ENDED" }, "*");
     };
     src.start(0);
