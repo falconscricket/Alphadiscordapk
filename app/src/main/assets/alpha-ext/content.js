@@ -219,6 +219,9 @@
         </div>
         <div class="body">
           <div class="status"><div class="dot" id="statusDot"></div><span id="statusText">Loaded \u2014 join a call to activate</span></div>
+          <div style="display:flex;gap:6px"><button class="test-btn" id="stutterBtn" style="flex:1">\u26A1 Stutter Fix</button><button class="test-btn on" id="autoBtn" style="flex:1">\u{1F916} Auto: ON</button></div>
+          <div id="msLine" style="font-size:11px;opacity:.75;text-align:center;margin:2px 0 8px">Engine delay: \u2014 ms</div>
+          <div id="netLine" style="font-size:11px;opacity:.75;text-align:center;margin:0 0 8px">Net: join a call to measure</div>
           <div class="meter"><div class="meter-fill" id="meterFill"></div></div>
 
           <div class="panel active" data-panel="boost">
@@ -502,6 +505,17 @@
       pushState({ enabled: e.target.checked });
       $("#statusSub").textContent = e.target.checked ? "v9 \u00B7 Mic Boost" : "v9 \u00B7 Bypassed";
     });
+    $("#stutterBtn").addEventListener("click", () => {
+      $("#statusText").textContent = "Fixing stutter\u2026";
+      window.postMessage({ type: "ALPHA_STUTTER_FIX" }, "*");
+    });
+    let autoOnUi = true;
+    $("#autoBtn").addEventListener("click", () => {
+      autoOnUi = !autoOnUi;
+      $("#autoBtn").classList.toggle("on", autoOnUi);
+      $("#autoBtn").textContent = autoOnUi ? "\u{1F916} Auto: ON" : "\u{1F916} Auto: OFF";
+      window.postMessage({ type: "ALPHA_AUTO", on: autoOnUi }, "*");
+    });
     $("#testBtn").addEventListener("click", () => {
       testOn = !testOn;
       $("#testBtn").classList.toggle("on", testOn);
@@ -650,6 +664,17 @@
         $("#statusText").textContent = "Error: " + msg.message;
       } else if (msg.type === "ALPHA_STATE_SYNC") {
         state = msg.value; hydrate();
+      } else if (msg.type === "ALPHA_LATENCY") {
+        $("#msLine").textContent = "Engine delay: ~" + msg.ms + " ms" + (msg.auto ? " \u00B7 Auto " + (msg.tuned ? "tuned \u00D7" + msg.tuned : "stable \u2713") : " \u00B7 Auto off");
+      } else if (msg.type === "ALPHA_NET") {
+        const nl = $("#netLine");
+        const base = "ping " + msg.rtt + " ms \u00B7 loss " + msg.loss + "% \u00B7 jitter " + msg.jitter + " ms";
+        if (msg.q === "good") { nl.textContent = "Net: Good \u2713 \u2014 " + base; nl.style.color = "#7CFC9A"; }
+        else if (msg.q === "weak") { nl.textContent = "Net: Weak \u2014 " + base + " (cut-outs can be your internet)"; nl.style.color = "#FFD166"; }
+        else { nl.textContent = "Net: Bad \u2014 " + base + " (your internet is dropping packets)"; nl.style.color = "#FF6B6B"; }
+      } else if (msg.type === "ALPHA_FIX_DONE") {
+        if (msg.ms != null) $("#msLine").textContent = "Engine delay: ~" + msg.ms + " ms";
+        if (msg.manual) { $("#statusText").textContent = "Stutter fix applied \u2713 (" + (msg.did.length ? msg.did.join(", ") : "already optimal") + ")"; }
       } else if (msg.type === "ALPHA_SB_PRELOADED") {
         sbReady.add(msg.slot);
       } else if (msg.type === "ALPHA_SB_MISS") {

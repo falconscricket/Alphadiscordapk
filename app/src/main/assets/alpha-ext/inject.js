@@ -14,7 +14,7 @@
     autoGainMax: false,          // 1-100x secondary multiplier ("Volume Booster")
 
     disableAGC: true,
-    disableNS: false,
+    disableNS: true,
 
     // 5-band EQ, now -24..+24 dB per band
 
@@ -33,6 +33,8 @@
     eq60: -24, eq250: -24, eq1k: 24, eq4k: -24, eq12k: -24,
     gateEnabled: true,
     gateThreshold: -20,
+    gateHold: 0.18,
+    gateRel: 0.06,
     heavyEnabled: true,
 
     // Heavy / distortion
@@ -159,15 +161,32 @@
   // ScriptProcessor(512) fallback. When the gate is OFF it is wired out of the path completely.
   const GATE_WORKLET = `
 class AlphaGate extends AudioWorkletProcessor {
-  constructor(){ super(); this.on=false; this.th=0.1; this.env=0; this.port.onmessage=(e)=>{ this.on=!!e.data.on; this.th=e.data.th; }; }
+  constructor(){
+    super(); this.on=false; this.th=0.01; this.env=0; this.g=1; this.holdLeft=0; this.holdN=Math.round(0.18*sampleRate);
+    this.open=false; this.ever=false; this.closedAt=0; this.frame=0; this.flaps=0; this.flapWin=Math.round(0.12*sampleRate);
+    this.ca=1-Math.exp(-1/(0.002*sampleRate)); this.cr=1-Math.exp(-1/(0.06*sampleRate));
+    this.port.onmessage=(e)=>{ const d=e.data; this.on=!!d.on; this.th=d.th; this.holdN=Math.round((d.hold||0)*sampleRate); this.cr=1-Math.exp(-1/(Math.max(0.005,d.rel||0.06)*sampleRate)); };
+  }
   process(inputs, outputs){
     const a = inputs[0] && inputs[0][0], b = outputs[0] && outputs[0][0];
     if (!b) return true;
     if (!a) { b.fill(0); return true; }
     if (!this.on) { b.set(a); return true; }
-    let env = this.env; const th = this.th;
-    for (let i = 0; i < a.length; i++) { const s = a[i]; const m = s < 0 ? -s : s; env = m > env ? m : env * 0.995; b[i] = env > th ? s : s * 0.05; }
-    this.env = env; return true;
+    let env=this.env, g=this.g, hl=this.holdLeft, open=this.open; const th=this.th, ca=this.ca, cr=this.cr, hn=this.holdN, fr=this.frame;
+    for (let i=0;i<a.length;i++){
+      const s=a[i], m=s<0?-s:s;
+      env = m>env ? m : env*0.9995;
+      if (env>th) hl=hn; else if (hl>0) hl--;
+      const isOpen = (env>th || hl>0);
+      if (isOpen && !open) { open=true; if (this.ever && fr+i-this.closedAt < this.flapWin) this.flaps++; }
+      else if (!isOpen && open) { open=false; this.ever=true; this.closedAt=fr+i; }
+      const t = isOpen ? 1 : 0.05;
+      g += (t-g)*(t>g?ca:cr);
+      b[i]=s*g;
+    }
+    this.env=env; this.g=g; this.holdLeft=hl; this.open=open; this.frame=fr+a.length;
+    if (this.flaps) { this.port.postMessage({flap:this.flaps}); this.flaps=0; }
+    return true;
   }
 }
 registerProcessor("alpha-gate", AlphaGate);`;
@@ -184,16 +203,26 @@ registerProcessor("alpha-gate", AlphaGate);`;
   }
   function makeGateScriptNode(c) {
     const node = c.createScriptProcessor(512, 1, 1);
-    node._gateEnabled = true; node._thresholdDb = -50; node._envelope = 0;
+    node._thresholdDb = -50; node._hold = 0.18; node._rel = 0.06; node._env = 0; node._g = 1; node._hl = 0; node._open = false; node._ever = false; node._closedAt = 0; node._fr = 0;
     node.onaudioprocess = (ev) => {
       const input = ev.inputBuffer.getChannelData(0);
       const output = ev.outputBuffer.getChannelData(0);
-      const thresh = dbToGain(node._thresholdDb);
+      const sr = c.sampleRate, th = dbToGain(node._thresholdDb), hn = Math.round(node._hold * sr);
+      const ca = 1 - Math.exp(-1 / (0.002 * sr)), cr = 1 - Math.exp(-1 / (Math.max(0.005, node._rel) * sr));
+      let env = node._env, g = node._g, hl = node._hl;
       for (let i = 0; i < input.length; i++) {
-        const s = input[i];
-        node._envelope = Math.max(Math.abs(s), node._envelope * 0.995);
-        output[i] = node._envelope > thresh ? s : s * 0.05;
+        const s = input[i], m = s < 0 ? -s : s;
+        env = m > env ? m : env * 0.9995;
+        if (env > th) hl = hn; else if (hl > 0) hl--;
+        const isOpen = env > th || hl > 0;
+        if (isOpen && !node._open) { node._open = true; if (node._ever && node._fr + i - node._closedAt < 0.12 * sr) autoFlaps++; }
+        else if (!isOpen && node._open) { node._open = false; node._ever = true; node._closedAt = node._fr + i; }
+        const t = isOpen ? 1 : 0.05;
+        g += (t - g) * (t > g ? ca : cr);
+        output[i] = s * g;
       }
+      node._fr += input.length;
+      node._env = env; node._g = g; node._hl = hl;
     };
     return node;
   }
@@ -208,7 +237,7 @@ registerProcessor("alpha-gate", AlphaGate);`;
       }
       if (want !== "bypass" && want !== g.kind && g.node) { try { g.node.disconnect(); } catch (_) {} g.node = null; }
       if (want === "worklet" && !g.node) {
-        try { g.node = new AudioWorkletNode(c, "alpha-gate", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] }); } catch (_) { want = gateWorklet = "failed"; want = "script"; }
+        try { g.node = new AudioWorkletNode(c, "alpha-gate", { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] }); g.node.port.onmessage = (ev) => { if (ev.data && ev.data.flap) autoFlaps += ev.data.flap; }; } catch (_) { want = gateWorklet = "failed"; want = "script"; }
       }
       if (want === "script" && !g.node) g.node = makeGateScriptNode(c);
       if (want !== g.kind) {
@@ -219,10 +248,11 @@ registerProcessor("alpha-gate", AlphaGate);`;
         g.kind = want;
       }
       const th = dbToGain(g.db);
-      if (g.node && want === "worklet") g.node.port.postMessage({ on: true, th });
-      else if (g.node && want === "script") { g.node._gateEnabled = true; g.node._thresholdDb = g.db; }
+      if (g.node && want === "worklet") g.node.port.postMessage({ on: true, th, hold: g.hold, rel: g.rel });
+      else if (g.node && want === "script") { g.node._thresholdDb = g.db; g.node._hold = g.hold; g.node._rel = g.rel; }
     };
-    g.set = function (enabled, db) { g.enabled = !!enabled; g.db = db; g._apply(); };
+    g.hold = 0.18; g.rel = 0.06;
+    g.set = function (enabled, db, hold, rel) { g.enabled = !!enabled; g.db = db; if (hold != null) g.hold = hold; if (rel != null) g.rel = rel; g._apply(); };
     return g;
   }
 
@@ -270,7 +300,7 @@ registerProcessor("alpha-gate", AlphaGate);`;
     e.echoFeedback.gain.setTargetAtTime(echoOn ? ep.feedback : 0, t, 0.05);
     e.echoWet.gain.setTargetAtTime(echoOn ? ep.mix : 0, t, 0.05);
 
-    e.gate.set(on && state.gateEnabled, state.gateThreshold);
+    e.gate.set(on && state.gateEnabled, state.gateThreshold, state.gateHold, state.gateRel);
 
     if (e.sbGain) e.sbGain.gain.setTargetAtTime(state.sbVolume, t, 0.02);
   }
@@ -356,11 +386,152 @@ registerProcessor("alpha-gate", AlphaGate);`;
   }
 
   // ---------------------------------------------------------------------
+  // Stutter protection: keep the audio clock running, re-acquire a lost mic, one-tap auto fix
+  // ---------------------------------------------------------------------
+  let lastAudioConstraints = true;
+  let autoFixedOnce = false;
+  function allEngines() { return engines.concat(testEngine ? [testEngine] : []); }
+  function estimateMs() {
+    if (!ctx) return null;
+    let ms = (ctx.baseLatency || 0) * 1000 + 6; // + DynamicsCompressor look-ahead
+    const e = engines[engines.length - 1] || testEngine;
+    if (e) {
+      if (e.gate && e.gate.kind === "worklet") ms += (128 / ctx.sampleRate) * 1000;
+      else if (e.gate && e.gate.kind === "script") ms += (1024 / ctx.sampleRate) * 1000;
+      if (e._pitchLive) ms += (4096 / ctx.sampleRate) * 1000;
+    }
+    return Math.round(ms * 10) / 10;
+  }
+  let autoOn = true, autoLevel = 0, autoTuned = 0, autoFlaps = 0, underruns = 0, lastWall = 0, lastCt = 0, meterEnabled = true;
+  function postLatency() {
+    const ms = estimateMs();
+    if (ms != null) window.postMessage({ type: TAG + "_LATENCY", ms, auto: autoOn, level: autoLevel, tuned: autoTuned }, "*");
+  }
+  // Runs every 2 s: watches for the gate chopping speech and for the audio clock falling behind,
+  // and quietly retunes the engine. No button needed.
+  function autoTick() {
+    if (!autoOn || !allEngines().length) { lastWall = 0; return; }
+    if (autoFlaps >= 3) {
+      state.gateThreshold = Math.max(-60, state.gateThreshold - 6);
+      state.gateHold = Math.min(0.6, (state.gateHold || 0.18) + 0.1);
+      autoTuned++;
+      allEngines().forEach(applyState);
+      window.postMessage({ type: TAG + "_STATE_SYNC", value: state }, "*");
+    }
+    autoFlaps = 0;
+    if (ctx && ctx.state === "running") {
+      const now = performance.now();
+      if (lastWall) {
+        const dw = (now - lastWall) / 1000, dc = ctx.currentTime - lastCt;
+        if (dw > 1 && dc / dw < 0.92) underruns++; else if (underruns > 0 && Math.random() < 0.0) underruns--;
+      }
+      lastWall = now; lastCt = ctx.currentTime;
+    } else lastWall = 0;
+    if (underruns >= 2 && autoLevel < 2) {
+      autoLevel++; underruns = 0; autoTuned++;
+      allEngines().forEach((e) => { try { e.heavy.shaper.oversample = "none"; } catch (_) {} });
+      if (autoLevel >= 2) meterEnabled = false; // free the main thread: stop the VU meter
+    }
+  }
+  function micAlive(e) { const t = e.sourceStream && e.sourceStream.getAudioTracks(); return !!(t && t.length && t.some((x) => x.readyState === "live")); }
+  function watchTracks(e, stream) {
+    stream.getAudioTracks().forEach((tr) => tr.addEventListener("ended", () => reacquire(e, 0)));
+  }
+  function reacquire(e, n) {
+    if (allEngines().indexOf(e) < 0) return;
+    if (e.dest.stream.getAudioTracks().every((t) => t.readyState === "ended")) return; // the call itself ended
+    if (micAlive(e)) return;
+    if (n >= 4) { window.postMessage({ type: TAG + "_ERROR", message: "Mic was lost - tap Stutter Auto Fix or rejoin" }, "*"); return; }
+    setTimeout(() => {
+      if (micAlive(e)) return;
+      origGUM({ audio: lastAudioConstraints }).then((ns) => {
+        const c = getCtx();
+        try { e.source.disconnect(); } catch (_) {}
+        e.source = c.createMediaStreamSource(ns);
+        e.source.connect(e.gainNode);
+        e.sourceStream = ns;
+        watchTracks(e, ns);
+        window.postMessage({ type: TAG + "_HOOKED" }, "*");
+      }).catch(() => reacquire(e, n + 1));
+    }, 350 * (n + 1));
+  }
+  function stutterFix(manual) {
+    const did = [];
+    if (state.gateThreshold > -45) { state.gateThreshold = -45; did.push("gate"); }
+    state.gateHold = 0.3; state.gateRel = 0.08;
+    allEngines().forEach((e) => {
+      try { if (e.heavy.shaper.oversample !== "none") { e.heavy.shaper.oversample = "none"; did.push("oversample"); } } catch (_) {}
+      applyState(e);
+      if (!micAlive(e)) { reacquire(e, 0); did.push("mic"); }
+    });
+    if (ctx && ctx.state !== "running") { ctx.resume().catch(() => {}); did.push("audio"); }
+    window.postMessage({ type: TAG + "_STATE_SYNC", value: state }, "*");
+    window.postMessage({ type: TAG + "_FIX_DONE", ms: estimateMs(), manual: !!manual, did }, "*");
+  }
+  function keepAlive() { if (ctx && ctx.state !== "running") ctx.resume().catch(() => {}); }
+  setInterval(() => { keepAlive(); try { autoTick(); } catch (_) {} if (engines.length || testEngine) postLatency(); }, 2000);
+  document.addEventListener("visibilitychange", keepAlive);
+  window.addEventListener("pageshow", keepAlive);
+
+  // ---------------------------------------------------------------------
+  // Connection monitor: tells you whether a cut-out is the network (ping / packet loss) or not,
+  // and asks the browser to send the mic audio at high priority.
+  // ---------------------------------------------------------------------
+  const pcs = new Set();
+  const taggedSenders = new WeakSet();
+  try {
+    const NativePC = window.RTCPeerConnection;
+    if (NativePC && !NativePC.__alphaWrapped) {
+      const Wrapped = function (...args) {
+        const pc = new NativePC(...args);
+        pcs.add(pc);
+        pc.addEventListener("connectionstatechange", () => { if (pc.connectionState === "closed") pcs.delete(pc); });
+        return pc;
+      };
+      Wrapped.prototype = NativePC.prototype;
+      Object.setPrototypeOf(Wrapped, NativePC);
+      Wrapped.__alphaWrapped = true;
+      window.RTCPeerConnection = Wrapped;
+    }
+  } catch (_) {}
+  async function netTick() {
+    let best = null;
+    for (const pc of Array.from(pcs)) {
+      if (pc.connectionState !== "connected") continue;
+      try {
+        pc.getSenders().forEach((snd) => {
+          if (!snd.track || snd.track.kind !== "audio" || taggedSenders.has(snd)) return;
+          taggedSenders.add(snd);
+          try {
+            const p = snd.getParameters();
+            if (p.encodings && p.encodings.length) {
+              p.encodings[0].priority = "high";
+              p.encodings[0].networkPriority = "high";
+              snd.setParameters(p).catch(() => {});
+            }
+          } catch (_) {}
+        });
+        const stats = await pc.getStats();
+        stats.forEach((r) => {
+          if (r.type === "remote-inbound-rtp" && (r.kind === "audio" || r.mediaType === "audio")) {
+            best = { rtt: Math.round((r.roundTripTime || 0) * 1000), loss: Math.round((r.fractionLost || 0) * 1000) / 10, jitter: Math.round((r.jitter || 0) * 1000) };
+          }
+        });
+      } catch (_) {}
+    }
+    if (best) {
+      const q = (best.rtt > 250 || best.loss > 8) ? "bad" : (best.rtt > 150 || best.loss > 3) ? "weak" : "good";
+      window.postMessage({ type: TAG + "_NET", rtt: best.rtt, loss: best.loss, jitter: best.jitter, q }, "*");
+    }
+  }
+  setInterval(() => { netTick().catch(() => {}); }, 3000);
+
+  // ---------------------------------------------------------------------
   // Level meter (for the panel VU bar)
   // ---------------------------------------------------------------------
   let meterBuf = null, meterLast = 0, meterSent = -1;
   function meterLoop(ts) {
-    if (ts - meterLast >= 80) {          // ~12 updates/s is plenty for a VU bar
+    if (meterEnabled && ts - meterLast >= 80) {          // ~12 updates/s is plenty for a VU bar
       meterLast = ts;
       const e = engines[engines.length - 1] || testEngine;
       if (e && e.analyser) {
@@ -385,15 +556,19 @@ registerProcessor("alpha-gate", AlphaGate);`;
     if (!(constraints && constraints.audio)) return origGUM(constraints);
     const patched = Object.assign({}, constraints, {
       audio: Object.assign({}, typeof constraints.audio === "object" ? constraints.audio : {}, {
-        autoGainControl: !state.disableAGC,
-        noiseSuppression: !state.disableNS,
+        autoGainControl: false,
+        noiseSuppression: false,
+        echoCancellation: false,
         latency: { ideal: 0 }
       })
     });
+    lastAudioConstraints = patched.audio;
     return origGUM(patched).then((stream) => {
       try {
         const engine = buildEngine(stream);
         engines.push(engine);
+        watchTracks(engine, stream);
+        if (!autoFixedOnce) { autoFixedOnce = true; setTimeout(() => stutterFix(false), 600); }
         const outStream = engine.dest.stream;
         stream.getVideoTracks().forEach((vt) => outStream.addTrack(vt));
         window.postMessage({ type: TAG + "_HOOKED" }, "*");
@@ -417,9 +592,10 @@ registerProcessor("alpha-gate", AlphaGate);`;
   }
   function startTest() {
     stopTest();
-    origGUM({ audio: { autoGainControl: !state.disableAGC, noiseSuppression: !state.disableNS } })
+    origGUM({ audio: { autoGainControl: false, noiseSuppression: false, echoCancellation: false } })
       .then((stream) => {
         testEngine = buildEngine(stream);
+        watchTracks(testEngine, stream);
         const audioEl = new Audio();
         audioEl.srcObject = testEngine.dest.stream;
         audioEl.autoplay = true;
@@ -581,6 +757,13 @@ registerProcessor("alpha-gate", AlphaGate);`;
 
     } else if (msg.type === TAG + "_PING") {
       window.postMessage({ type: TAG + "_PONG", hooked: engines.length > 0 }, "*");
+
+    } else if (msg.type === TAG + "_STUTTER_FIX") {
+      autoLevel = 0; underruns = 0; meterEnabled = true;
+      stutterFix(true);
+    } else if (msg.type === TAG + "_AUTO") {
+      autoOn = !!msg.on; autoFlaps = 0; underruns = 0; lastWall = 0;
+      postLatency();
 
     } else if (msg.type === TAG + "_START_TEST") {
       startTest();

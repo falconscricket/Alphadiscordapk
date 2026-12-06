@@ -5,6 +5,9 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
+import android.os.PowerManager;
+import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -160,12 +163,41 @@ public class MainActivity extends Activity {
             need.add(Manifest.permission.RECORD_AUDIO);
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
             need.add(Manifest.permission.CAMERA);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            need.add(Manifest.permission.POST_NOTIFICATIONS);
         if (!need.isEmpty()) requestPermissions(need.toArray(new String[0]), 20);
+        else startKeepAlive();
+    }
+
+    /** Foreground service: keeps mic + Wi-Fi + CPU awake so calls don't cut when the screen/app changes. */
+    private void startKeepAlive() {
+        try {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return;
+            Intent i = new Intent(this, KeepAliveService.class);
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+        } catch (Exception e) {
+            Log.e("AlphaWA", "keep-alive start failed", e);
+        }
+        askBatteryExemptionOnce();
+    }
+
+    private void askBatteryExemptionOnce() {
+        try {
+            SharedPreferences sp = getSharedPreferences("alpha", MODE_PRIVATE);
+            if (sp.getBoolean("askedBattery", false)) return;
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                sp.edit().putBoolean("askedBattery", true).apply();
+                startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName())));
+            }
+        } catch (Exception ignored) { }
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 20) startKeepAlive();
         if (requestCode == REQ_PERMS && pendingAndroidPerms != null) {
             boolean ok = grantResults.length > 0;
             for (int r : grantResults) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
